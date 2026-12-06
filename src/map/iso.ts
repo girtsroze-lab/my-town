@@ -1,3 +1,5 @@
+import Phaser from "phaser";
+
 // Isometric grid math. Tiles are diamonds TILE_W wide and TILE_H tall.
 export const GRID_SIZE = 20;
 export const TILE_W = 64;
@@ -18,4 +20,9 @@ export function screenToGrid(x: number, y: number): { col: number; row: number }
   const row = Math.floor((b - a) / 2);
   if (col < 0 || row < 0 || col >= GRID_SIZE || row >= GRID_SIZE) return null;
   return { col, row };
+}
+
+// Converts a plain point to a Phaser vector for drawing calls.
+export function toVec(p: { x: number; y: number }): Phaser.Math.Vector2 {
+  return new Phaser.Math.Vector2(p.x, p.y);
 }
