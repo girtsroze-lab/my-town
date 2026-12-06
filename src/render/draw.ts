@@ -1,32 +1,58 @@
 import Phaser from "phaser";
-import { GRID_SIZE, TILE_W, TILE_H, gridToScreen, toVec } from "../map/iso";
+import { GRID_SIZE, worldToScreen } from "../map/iso";
 import { KindDef, Zone } from "../buildings/types";
-import { Building, Cell, keyOf } from "../world/state";
+import { Building, Road } from "../world/state";
 import { makeRng } from "../core/rng";
 
 type P = { x: number; y: number };
-const INK = 0x2a2118;
+const toVec = (p: P): Phaser.Math.Vector2 => new Phaser.Math.Vector2(p.x, p.y);
 
-// Diamond of a grid cell, with a small hand-drawn wobble from a seed.
-function cellPoints(col: number, row: number, wobble: number, rng: () => number): P[] {
-  const { x, y } = gridToScreen(col, row);
-  const j = () => (rng() - 0.5) * wobble;
-  return [
-    { x: x + j(), y: y + j() },
-    { x: x + TILE_W / 2 + j(), y: y + TILE_H / 2 + j() },
-    { x: x + j(), y: y + TILE_H + j() },
-    { x: x - TILE_W / 2 + j(), y: y + TILE_H / 2 + j() },
+// Corners of a building footprint in town coordinates (cells), with a hand-drawn wobble.
+export function footprint(b: Pick<Building, "u" | "v" | "w" | "h" | "rot" | "seed">): P[] {
+  const rng = makeRng(b.seed);
+  const a = (b.rot * Math.PI) / 180;
+  const local: P[] = [
+    { x: -b.w / 2, y: -b.h / 2 },
+    { x: 0, y: -b.h / 2 - 0.08 },
+    { x: b.w / 2, y: -b.h / 2 },
+    { x: b.w / 2 + 0.06, y: 0 },
+    { x: b.w / 2, y: b.h / 2 },
+    { x: 0, y: b.h / 2 + 0.06 },
+    { x: -b.w / 2, y: b.h / 2 },
+    { x: -b.w / 2 - 0.06, y: 0 },
   ];
+  return local.map((p) => {
+    const lx = p.x + (rng() - 0.5) * 0.12;
+    const ly = p.y + (rng() - 0.5) * 0.12;
+    return {
+      x: b.u + lx * Math.cos(a) - ly * Math.sin(a),
+      y: b.v + lx * Math.sin(a) + ly * Math.cos(a),
+    };
+  });
 }
 
-const GRASS = [0x7fb56a, 0x72ad60, 0x8bbd74];
 export function drawGround(g: Phaser.GameObjects.Graphics): void {
-  for (let r = 0; r < GRID_SIZE; r++) {
-    for (let c = 0; c < GRID_SIZE; c++) {
-      const rng = makeRng(c * 1000 + r + 7);
-      g.fillStyle(GRASS[Math.floor(rng() * GRASS.length)], 1);
-      g.fillPoints(cellPoints(c, r, 2, rng).map(toVec), true);
+  const corners = [
+    worldToScreen(0, 0),
+    worldToScreen(GRID_SIZE, 0),
+    worldToScreen(GRID_SIZE, GRID_SIZE),
+    worldToScreen(0, GRID_SIZE),
+  ];
+  g.fillStyle(0x7fb56a, 1);
+  g.fillPoints(corners.map(toVec), true);
+  // Soft darker and lighter patches so the ground isn't flat.
+  const rng = makeRng(99);
+  for (let i = 0; i < 70; i++) {
+    const cu = rng() * GRID_SIZE, cv = rng() * GRID_SIZE;
+    const rad = 1.5 + rng() * 3;
+    const pts: P[] = [];
+    for (let k = 0; k < 9; k++) {
+      const a = (k / 9) * Math.PI * 2;
+      const rr = rad * (0.8 + rng() * 0.4);
+      pts.push(worldToScreen(cu + Math.cos(a) * rr, cv + Math.sin(a) * rr));
     }
+    g.fillStyle(i % 2 ? 0x6aa55c : 0x8cc37a, 0.5);
+    g.fillPoints(pts.map(toVec), true);
   }
 }
 
@@ -39,88 +65,105 @@ const ZONE_COLOR: Record<Zone, number> = {
   mining: 0x9c7a55,
 };
 
-export function drawZones(g: Phaser.GameObjects.Graphics, cells: Map<string, Cell>): void {
-  for (const [k, cell] of cells) {
-    if (!cell.zone) continue;
+// Zones are soft washes, not squares.
+export function drawZones(g: Phaser.GameObjects.Graphics, zones: Map<string, Zone>): void {
+  for (const [k, zone] of zones) {
     const [c, r] = k.split(",").map(Number);
     const rng = makeRng(c * 31 + r * 17 + 3);
-    g.fillStyle(ZONE_COLOR[cell.zone], 0.38);
-    g.fillPoints(cellPoints(c, r, 3, rng).map(toVec), true);
+    const pts: P[] = [];
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      const rr = 0.8 + rng() * 0.3;
+      pts.push(worldToScreen(c + 0.5 + Math.cos(a) * rr, r + 0.5 + Math.sin(a) * rr));
+    }
+    g.fillStyle(ZONE_COLOR[zone], 0.4);
+    g.fillPoints(pts.map(toVec), true);
   }
 }
 
-export function drawRoads(g: Phaser.GameObjects.Graphics, cells: Map<string, Cell>): void {
-  const roadCells: [number, number][] = [];
-  for (const [k, cell] of cells) if (cell.road) roadCells.push(k.split(",").map(Number) as [number, number]);
-  const roadSet = new Set(roadCells.map(([c, r]) => keyOf(c, r)));
-  const center = (c: number, r: number): P => {
-    const s = gridToScreen(c, r);
-    return { x: s.x, y: s.y + TILE_H / 2 };
-  };
-  // Packed dirt under each road cell.
-  for (const [c, r] of roadCells) {
-    const rng = makeRng(c * 97 + r * 13 + 1);
-    g.fillStyle(0xd8c49a, 1);
-    g.fillPoints(cellPoints(c, r, 3, rng).map(toVec), true);
+// Roads are smooth curves through their points.
+export function drawRoads(g: Phaser.GameObjects.Graphics, roads: Road[]): void {
+  for (const road of roads) {
+    const smooth = catmull(road.pts);
+    const screen = smooth.map(([u, v]) => worldToScreen(u, v));
+    strokePath(g, screen, 8, 0x9c8a66, 0.9);
+    strokePath(g, screen, 5.5, 0xdccba0, 1);
   }
-  // Soft connections between neighbouring road cells, so paths look organic.
-  for (const [c, r] of roadCells) {
-    for (const [dc, dr] of [[1, 0], [0, 1]]) {
-      if (roadSet.has(keyOf(c + dc, r + dr))) {
-        const a = center(c, r), b = center(c + dc, r + dr);
-        g.lineStyle(TILE_H * 0.7, 0xd8c49a, 1);
-        g.lineBetween(a.x, a.y, b.x, b.y);
-      }
+}
+
+function strokePath(g: Phaser.GameObjects.Graphics, pts: P[], width: number, color: number, alpha: number): void {
+  g.lineStyle(width, color, alpha);
+  g.beginPath();
+  g.moveTo(pts[0].x, pts[0].y);
+  for (let i = 1; i < pts.length; i++) g.lineTo(pts[i].x, pts[i].y);
+  g.strokePath();
+}
+
+function catmull(pts: [number, number][]): [number, number][] {
+  if (pts.length < 3) return pts;
+  const out: [number, number][] = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const p0 = pts[Math.max(0, i - 1)], p1 = pts[i], p2 = pts[i + 1], p3 = pts[Math.min(pts.length - 1, i + 2)];
+    for (let s = 0; s < 4; s++) {
+      const t = s / 4, t2 = t * t, t3 = t2 * t;
+      const f = (a: number, b: number, c: number, d: number) =>
+        0.5 * (2 * b + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3);
+      out.push([f(p0[0], p1[0], p2[0], p3[0]), f(p0[1], p1[1], p2[1], p3[1])]);
     }
   }
+  out.push(pts[pts.length - 1]);
+  return out;
 }
 
-// Draws a building as a hand-drawn extruded blob with shading and an ink outline.
+// A building is a hand-drawn block: walls shaded left and right, roof on top, ink outline.
 export function drawBuilding(g: Phaser.GameObjects.Graphics, b: Building, def: KindDef): void {
-  const rng = makeRng(b.seed);
-  const base = gridToScreen(b.col, b.row);
-  const cx = base.x;
-  const cy = base.y + TILE_H / 2;
-  // Rotation swaps the long axis, which changes the roof ridge.
-  const longX = b.rot % 2 === 0;
-  const rx = TILE_W * 0.3 * def.size * (longX ? 1.1 : 0.85);
-  const ry = TILE_H * 0.3 * def.size * (longX ? 0.85 : 1.1);
-  const n = 9;
-  const ground: P[] = [];
-  for (let i = 0; i < n; i++) {
-    const a = (i / n) * Math.PI * 2 + (rng() - 0.5) * 0.3;
-    const rr = 0.85 + rng() * 0.25;
-    ground.push({ x: cx + Math.cos(a) * rx * rr, y: cy + Math.sin(a) * ry * rr });
-  }
+  const base = footprint(b).map((p) => worldToScreen(p.x, p.y));
+  const n = base.length;
+  const cx = base.reduce((s, p) => s + p.x, 0) / n;
+  const cy = base.reduce((s, p) => s + p.y, 0) / n;
   const h = def.height;
-  const top = ground.map((p) => ({ x: p.x, y: p.y - h }));
+  const top = base.map((p) => ({ x: p.x, y: p.y - h }));
+  const ink = 0x2a2118;
 
-  // Shadow on the ground.
-  g.fillStyle(0x000000, 0.18);
-  g.fillPoints(ground.map((p) => ({ x: p.x + 4, y: p.y + 2 })).map(toVec), true);
+  // Shadow.
+  g.fillStyle(0x000000, 0.2);
+  g.fillPoints(base.map((p) => ({ x: p.x + 5, y: p.y + 3 })).map(toVec), true);
 
-  // Front walls only (edges facing the viewer), shaded left and right.
+  // Walls facing the viewer.
   for (let i = 0; i < n; i++) {
     const j = (i + 1) % n;
-    const mx = (ground[i].x + ground[j].x) / 2;
-    const my = (ground[i].y + ground[j].y) / 2;
-    if (my < cy) continue; // back edge, hidden
-    const color = mx < cx ? def.wallDark : def.wall;
-    g.fillStyle(color, 1);
-    g.fillPoints([top[i], top[j], ground[j], ground[i]].map(toVec), true);
-    g.lineStyle(1.5, INK, 0.9);
-    g.lineBetween(ground[i].x, ground[i].y, ground[j].x, ground[j].y);
+    const mx = (base[i].x + base[j].x) / 2;
+    const my = (base[i].y + base[j].y) / 2;
+    if (my < cy) continue;
+    g.fillStyle(mx < cx ? def.wallDark : def.wall, 1);
+    g.fillPoints([top[i], top[j], base[j], base[i]].map(toVec), true);
+    g.lineStyle(1.5, ink, 0.9);
+    g.lineBetween(base[i].x, base[i].y, base[j].x, base[j].y);
   }
 
   // Roof.
   g.fillStyle(def.roof, 1);
   g.fillPoints(top.map(toVec), true);
-  g.lineStyle(1.5, INK, 0.9);
+  g.lineStyle(1.5, ink, 0.9);
   g.strokePoints(top.map(toVec), true);
 
-  // Ridge line along the long axis.
+  // Ridge along the long side of the footprint.
+  const a = (b.rot * Math.PI) / 180;
+  const long = b.w >= b.h;
+  const half = (long ? b.w : b.h) * 0.3;
+  const dir = long ? [Math.cos(a), Math.sin(a)] : [-Math.sin(a), Math.cos(a)];
+  const r1 = worldToScreen(b.u - dir[0] * half, b.v - dir[1] * half);
+  const r2 = worldToScreen(b.u + dir[0] * half, b.v + dir[1] * half);
   g.lineStyle(2, 0xffffff, 0.35);
-  if (longX) g.lineBetween(cx - rx * 0.6, cy - h, cx + rx * 0.6, cy - h);
-  else g.lineBetween(cx, cy - h - ry * 0.6, cx, cy - h + ry * 0.6);
+  g.lineBetween(r1.x, r1.y - h, r2.x, r2.y - h);
+}
+
+// Footprint preview for the cursor.
+export function drawGhost(g: Phaser.GameObjects.Graphics, b: Pick<Building, "u" | "v" | "w" | "h" | "rot" | "seed">, ok: boolean): void {
+  const pts = footprint(b).map((p) => worldToScreen(p.x, p.y));
+  g.fillStyle(ok ? 0xffffff : 0xff5555, 0.3);
+  g.fillPoints(pts.map(toVec), true);
+  g.lineStyle(2, ok ? 0xffffff : 0xff5555, 0.9);
+  g.strokePoints(pts.map(toVec), true);
 }
 

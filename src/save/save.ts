@@ -1,34 +1,40 @@
-import { Building, GameState, Person, Cell } from "../world/state";
+import { Building, GameState, Person, Road } from "../world/state";
+import { Zone } from "../buildings/types";
+import { getRotSteps, setRotSteps } from "../map/iso";
 
 export interface SaveData {
-  v: 2;
+  v: 3;
   seed: number;
-  cells: [string, Cell][];
+  zones: [string, string][];
+  roads: Road[];
   buildings: Building[];
   people: Person[];
   nextId: number;
+  nextBid: number;
   log: string[];
   zoom: number;
   scrollX: number;
   scrollY: number;
-  mapRot: number;
+  rotSteps: number;
 }
 
-const KEY = "my-town-save-v2";
+const KEY = "my-town-save-v3";
 
-export function saveGame(g: GameState, cam: { zoom: number; scrollX: number; scrollY: number }, mapRot: number): void {
+export function saveGame(g: GameState, cam: { zoom: number; scrollX: number; scrollY: number }): void {
   const data: SaveData = {
-    v: 2,
+    v: 3,
     seed: g.seed,
-    cells: [...g.cells.entries()],
+    zones: [...g.zones.entries()],
+    roads: g.roads,
     buildings: [...g.buildings.values()],
     people: g.people,
     nextId: g.nextId,
+    nextBid: g.nextBid,
     log: g.log,
     zoom: cam.zoom,
     scrollX: cam.scrollX,
     scrollY: cam.scrollY,
-    mapRot,
+    rotSteps: getRotSteps(),
   };
   try {
     localStorage.setItem(KEY, JSON.stringify(data));
@@ -42,13 +48,16 @@ export function loadGame(): { state: GameState; cam: SaveData } | null {
     const raw = localStorage.getItem(KEY);
     if (!raw) return null;
     const d = JSON.parse(raw) as SaveData;
-    if (d.v !== 2) return null;
+    if (d.v !== 3) return null;
     const state = new GameState(d.seed);
-    state.cells = new Map(d.cells);
+    state.zones = new Map(d.zones as [string, Zone][]);
+    state.roads = d.roads;
     state.buildings = new Map(d.buildings.map((b) => [b.key, b]));
     state.people = d.people;
     state.nextId = d.nextId;
+    state.nextBid = d.nextBid;
     state.log = d.log;
+    setRotSteps(d.rotSteps);
     return { state, cam: d };
   } catch {
     return null;

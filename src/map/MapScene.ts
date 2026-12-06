@@ -1,16 +1,16 @@
 import Phaser from "phaser";
-import { GRID_SIZE, TILE_W, TILE_H, gridToScreen, screenToGrid, toVec } from "./iso";
+import { worldToScreen, screenToWorld, inMap, setRotSteps, getRotSteps, GRID_SIZE } from "./iso";
 import { KINDS, Kind, ZONES, Zone, kindDef } from "../buildings/types";
-import { drawBuilding, drawGround, drawRoads, drawZones } from "../render/draw";
-import { GameState, keyOf } from "../world/state";
+import { drawBuilding, drawGhost, drawGround, drawRoads, drawZones } from "../render/draw";
+import { GameState, cellKey } from "../world/state";
 import { loadGame, saveGame } from "../save/save";
 import { createHud, hudText } from "../ui/hud";
 
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 2.5;
 const DRAG_THRESHOLD = 5;
-const ROT_STEP = Math.PI / 12; // 15 degrees
 const TICK_MS = 3000;
+const ROAD_STEP = 0.35; // cells between road points while drawing
 
 type Mode = { type: "build"; kind: Kind } | { type: "zone" } | { type: "road" };
 
@@ -18,8 +18,9 @@ export class MapScene extends Phaser.Scene {
   private state!: GameState;
   private mode: Mode = { type: "build", kind: "house" };
   private zoneIndex = 0;
-  private mapRot = 0;
-  private hover: { col: number; row: number } | null = null;
+  private hover: { u: number; v: number } | null = null;
+  private drawingRoad: [number, number][] | null = null;
+  private spaceDown = false;
 
   private groundLayer!: Phaser.GameObjects.Graphics;
   private zoneLayer!: Phaser.GameObjects.Graphics;
@@ -33,6 +34,7 @@ export class MapScene extends Phaser.Scene {
   private lastX = 0;
   private lastY = 0;
   private dragging = false;
+  private painting = false;
 
   constructor() {
     super("MapScene");
@@ -50,65 +52,111 @@ export class MapScene extends Phaser.Scene {
       this.state = saved.state;
       this.cameras.main.setZoom(saved.cam.zoom);
       this.cameras.main.setScroll(saved.cam.scrollX, saved.cam.scrollY);
-      this.mapRot = saved.cam.mapRot;
     } else {
       this.state = GameState.newTown(Math.floor(Math.random() * 1e9));
-      const center = gridToScreen(GRID_SIZE / 2, GRID_SIZE / 2);
-      this.cameras.main.centerOn(center.x, center.y + TILE_H / 2);
+      const c = worldToScreen(GRID_SIZE / 2, GRID_SIZE / 2);
+      this.cameras.main.centerOn(c.x, c.y);
     }
-    this.cameras.main.setRotation(this.mapRot);
 
     this.input.mouse?.disableContextMenu();
     this.hud = createHud(this);
-
     drawGround(this.groundLayer);
 
-    this.input.on("pointerdown", (p: Phaser.Input.Pointer) => {
-      this.downX = p.x;
-      this.downY = p.y;
-      this.lastX = p.x;
-      this.lastY = p.y;
-      this.dragging = false;
-    });
-
-    this.input.on("pointermove", (p: Phaser.Input.Pointer) => {
-      this.updateHover(p);
-      if (!p.isDown) return;
-      if (!this.dragging && Phaser.Math.Distance.Between(this.downX, this.downY, p.x, p.y) > DRAG_THRESHOLD) {
-        this.dragging = true;
-      }
-      if (this.dragging) this.panBy(p.x - this.lastX, p.y - this.lastY);
-      this.lastX = p.x;
-      this.lastY = p.y;
-    });
-
-    this.input.on("pointerup", (p: Phaser.Input.Pointer) => {
-      if (this.dragging) {
-        this.persist();
-        return;
-      }
-      const cell = this.cellAt(p);
-      if (!cell) return;
-      if (p.rightButtonReleased()) this.removeAt(cell.col, cell.row);
-      else this.applyAt(cell.col, cell.row);
-    });
-
+    this.input.on("pointerdown", (p: Phaser.Input.Pointer) => this.onDown(p));
+    this.input.on("pointermove", (p: Phaser.Input.Pointer) => this.onMove(p));
+    this.input.on("pointerup", (p: Phaser.Input.Pointer) => this.onUp(p));
     this.input.on("wheel", (_p: Phaser.Input.Pointer, _o: unknown, _dx: number, dy: number) => {
       const cam = this.cameras.main;
       cam.setZoom(Phaser.Math.Clamp(cam.zoom * (dy > 0 ? 0.9 : 1.1), MIN_ZOOM, MAX_ZOOM));
       this.persist();
     });
-
-    this.input.keyboard?.on("keydown", (e: KeyboardEvent) => this.onKey(e));
+    this.input.keyboard?.on("keydown", (e: KeyboardEvent) => this.onKey(e, true));
+    this.input.keyboard?.on("keyup", (e: KeyboardEvent) => this.onKey(e, false));
 
     this.time.addEvent({ delay: TICK_MS, loop: true, callback: () => this.onTick() });
 
     this.redrawAll();
+    this.refreshHud();
     this.persist();
   }
 
   // ----- input -----
-  private onKey(e: KeyboardEvent): void {
+  private pointerUv(p: Phaser.Input.Pointer): { u: number; v: number } {
+    const w = this.cameras.main.getWorldPoint(p.x, p.y);
+    return screenToWorld(w.x, w.y);
+  }
+
+  private onDown(p: Phaser.Input.Pointer): void {
+    this.downX = p.x;
+    this.downY = p.y;
+    this.lastX = p.x;
+    this.lastY = p.y;
+    this.dragging = false;
+    const uv = this.pointerUv(p);
+    if (this.spaceDown) return;
+    if (this.mode.type === "zone") {
+      this.painting = true;
+      this.paintAt(uv.u, uv.v, p.rightButtonDown());
+    } else if (this.mode.type === "road" && p.leftButtonDown()) {
+      this.drawingRoad = [[uv.u, uv.v]];
+    }
+  }
+
+  private onMove(p: Phaser.Input.Pointer): void {
+    const uv = this.pointerUv(p);
+    this.hover = inMap(uv.u, uv.v) ? uv : null;
+    this.drawHover();
+    if (!p.isDown) return;
+    const moved = Phaser.Math.Distance.Between(this.downX, this.downY, p.x, p.y) > DRAG_THRESHOLD;
+    if (this.spaceDown || (this.mode.type === "build" && moved)) {
+      this.dragging = true;
+      const cam = this.cameras.main;
+      cam.scrollX -= (p.x - this.lastX) / cam.zoom;
+      cam.scrollY -= (p.y - this.lastY) / cam.zoom;
+    } else if (this.painting && this.mode.type === "zone") {
+      this.paintAt(uv.u, uv.v, p.rightButtonDown());
+    } else if (this.drawingRoad) {
+      const last = this.drawingRoad[this.drawingRoad.length - 1];
+      if (Math.hypot(uv.u - last[0], uv.v - last[1]) >= ROAD_STEP) this.drawingRoad.push([uv.u, uv.v]);
+      this.redrawRoadsPreview();
+    }
+    this.lastX = p.x;
+    this.lastY = p.y;
+    this.refreshHud();
+  }
+
+  private onUp(p: Phaser.Input.Pointer): void {
+    const uv = this.pointerUv(p);
+    if (this.painting) {
+      this.painting = false;
+      this.persist();
+      return;
+    }
+    if (this.drawingRoad) {
+      const pts = this.drawingRoad;
+      this.drawingRoad = null;
+      if (!this.state.addRoad(pts)) this.state.note("A road can't run through a building.");
+      this.afterEdit();
+      return;
+    }
+    if (this.dragging) {
+      this.dragging = false;
+      this.persist();
+      return;
+    }
+    if (this.spaceDown || !inMap(uv.u, uv.v)) return;
+    if (p.rightButtonReleased()) this.removeAt(uv.u, uv.v);
+    else if (this.mode.type === "build") this.placeAt(uv.u, uv.v);
+    this.afterEdit();
+  }
+
+  private onKey(e: KeyboardEvent, down: boolean): void {
+    if (e.code === "Space") {
+      this.spaceDown = down;
+      e.preventDefault();
+      return;
+    }
+    if (!down) return;
     const k = e.key.toLowerCase();
     if (/^[1-9]$/.test(e.key)) {
       const def = KINDS[Number(e.key) - 1];
@@ -121,79 +169,49 @@ export class MapScene extends Phaser.Scene {
       this.zoneIndex = (this.zoneIndex + (k === "]" ? 1 : ZONES.length - 1)) % ZONES.length;
     } else if (k === "r") {
       if (this.hover) {
-        this.state.rotate(keyOf(this.hover.col, this.hover.row));
+        const b = this.state.buildingAt(this.hover.u, this.hover.v);
+        if (b) this.state.rotateBuilding(b.key);
         this.afterEdit();
       }
-    } else if (k === "q") {
-      this.setMapRot(this.mapRot - ROT_STEP);
-    } else if (k === "e") {
-      this.setMapRot(this.mapRot + ROT_STEP);
+    } else if (k === "q" || k === "e") {
+      setRotSteps(getRotSteps() + (k === "e" ? 1 : -1));
+      this.redrawAll();
+      this.persist();
     } else {
       return;
     }
     this.refreshHud();
   }
 
-  private setMapRot(rad: number): void {
-    this.mapRot = Phaser.Math.Angle.Wrap(rad);
-    this.cameras.main.setRotation(this.mapRot);
-    this.persist();
-    this.refreshHud();
-  }
-
-  // Pan in map-rotated space, so dragging follows the mouse at any angle.
-  private panBy(dxScreen: number, dyScreen: number): void {
-    const cam = this.cameras.main;
-    const cos = Math.cos(-this.mapRot), sin = Math.sin(-this.mapRot);
-    const dx = dxScreen * cos - dyScreen * sin;
-    const dy = dxScreen * sin + dyScreen * cos;
-    cam.scrollX -= dx / cam.zoom;
-    cam.scrollY -= dy / cam.zoom;
-  }
-
-  private cellAt(p: Phaser.Input.Pointer): { col: number; row: number } | null {
-    const world = this.cameras.main.getWorldPoint(p.x, p.y);
-    return screenToGrid(world.x, world.y);
-  }
-
-  private updateHover(p: Phaser.Input.Pointer): void {
-    const cell = this.cellAt(p);
-    const same = (cell === null && this.hover === null) ||
-      (cell !== null && this.hover !== null && cell.col === this.hover.col && cell.row === this.hover.row);
-    if (same) return;
-    this.hover = cell;
-    this.drawHover();
-    this.refreshHud();
-  }
-
   // ----- edits -----
-  private applyAt(c: number, r: number): void {
-    if (this.mode.type === "build") {
-      const err = this.state.canPlace(c, r, this.mode.kind);
-      if (err) {
-        this.state.note(err);
-      } else {
-        this.state.placeBuilding(c, r, this.mode.kind);
-      }
-    } else if (this.mode.type === "zone") {
-      const zone: Zone = ZONES[this.zoneIndex];
-      if (!this.state.setZone(c, r, zone)) this.state.note("Cannot zone here while a building is there.");
-    } else {
-      this.state.setRoad(c, r, !this.state.roadAt(c, r));
-    }
-    this.afterEdit();
+  private placeAt(u: number, v: number): void {
+    if (this.mode.type !== "build") return;
+    const err = this.state.canPlace(u, v, this.mode.kind);
+    if (err) this.state.note(err);
+    else this.state.placeBuilding(u, v, this.mode.kind);
   }
 
-  private removeAt(c: number, r: number): void {
-    const key = keyOf(c, r);
-    if (this.state.buildings.has(key)) {
-      this.state.removeBuilding(key);
-    } else if (this.state.roadAt(c, r)) {
-      this.state.setRoad(c, r, false);
+  private paintAt(u: number, v: number, clear: boolean): void {
+    if (!inMap(u, v)) return;
+    const c = Math.floor(u), r = Math.floor(v);
+    if (clear) {
+      if (this.state.buildingAt(u, v)) return;
+      this.state.setZoneCell(c, r, null);
     } else {
-      this.state.setZone(c, r, null);
+      const zone: Zone = ZONES[this.zoneIndex];
+      if (this.state.zones.get(cellKey(c, r)) === zone) return;
+      this.state.setZoneCell(c, r, zone);
     }
-    this.afterEdit();
+    this.redrawAll();
+  }
+
+  private removeAt(u: number, v: number): void {
+    const b = this.state.buildingAt(u, v);
+    if (b) {
+      this.state.removeBuilding(b.key);
+    } else if (!this.state.removeRoadNear(u, v, 0.6)) {
+      this.state.setZoneCell(Math.floor(u), Math.floor(v), null);
+    }
   }
 
   private afterEdit(): void {
@@ -204,11 +222,9 @@ export class MapScene extends Phaser.Scene {
   }
 
   private onTick(): void {
-    if (this.state.tick()) {
-      this.redrawAll();
-      this.persist();
-    }
+    if (this.state.tick()) this.redrawAll();
     this.refreshHud();
+    this.persist();
   }
 
   // ----- drawing -----
@@ -216,36 +232,49 @@ export class MapScene extends Phaser.Scene {
     this.zoneLayer.clear();
     this.roadLayer.clear();
     this.buildingLayer.clear();
-    drawZones(this.zoneLayer, this.state.cells);
-    drawRoads(this.roadLayer, this.state.cells);
-    const list = [...this.state.buildings.values()].sort((a, b) => a.col + a.row - (b.col + b.row));
+    drawZones(this.zoneLayer, this.state.zones);
+    drawRoads(this.roadLayer, this.state.roads);
+    // Back to front, so nearer buildings overlap farther ones.
+    const list = [...this.state.buildings.values()].sort((a, b) => a.u + a.v - (b.u + b.v));
     for (const b of list) drawBuilding(this.buildingLayer, b, kindDef(b.kind));
     this.drawHover();
+  }
+
+  private redrawRoadsPreview(): void {
+    this.roadLayer.clear();
+    drawRoads(this.roadLayer, this.state.roads);
+    if (this.drawingRoad && this.drawingRoad.length > 1) drawRoads(this.roadLayer, [{ pts: this.drawingRoad }]);
   }
 
   private drawHover(): void {
     this.hoverLayer.clear();
     if (!this.hover) return;
-    const { x, y } = gridToScreen(this.hover.col, this.hover.row);
-    const pts = [
-      { x, y },
-      { x: x + TILE_W / 2, y: y + TILE_H / 2 },
-      { x, y: y + TILE_H },
-      { x: x - TILE_W / 2, y: y + TILE_H / 2 },
-    ];
-    this.hoverLayer.lineStyle(2, 0xffffff, 0.9);
-    this.hoverLayer.strokePoints(pts.map(toVec), true);
+    if (this.mode.type === "build") {
+      const def = kindDef(this.mode.kind);
+      const ghost = {
+        u: this.hover.u,
+        v: this.hover.v,
+        w: def.w / 5,
+        h: def.h / 5,
+        rot: 0,
+        seed: 42,
+      };
+      const ok = this.state.canPlace(this.hover.u, this.hover.v, this.mode.kind) === null;
+      drawGhost(this.hoverLayer, ghost, ok);
+    } else {
+      const p = worldToScreen(this.hover.u, this.hover.v);
+      this.hoverLayer.lineStyle(2, 0xffffff, 0.9);
+      this.hoverLayer.strokeCircle(p.x, p.y, 6);
+    }
   }
 
   private hoverDescription(): string {
     if (!this.hover) return "Hover: outside the map";
-    const { col, row } = this.hover;
-    const k = keyOf(col, row);
-    const b = this.state.buildings.get(k);
-    const zone = this.state.zoneAt(col, row) ?? "unzoned";
-    const road = this.state.roadAt(col, row) ? ", road" : "";
-    if (b) return `Hover: ${b.name} (${kindDef(b.kind).label}), zone ${zone}${road}`;
-    return `Hover: ${zone} land${road}`;
+    const { u, v } = this.hover;
+    const zone = this.state.zoneAt(u, v) ?? "unzoned";
+    const b = this.state.buildingAt(u, v);
+    if (b) return `Hover: ${b.name} (${kindDef(b.kind).label}), zone ${zone}`;
+    return `Hover: ${zone} land`;
   }
 
   private refreshHud(): void {
@@ -255,15 +284,13 @@ export class MapScene extends Phaser.Scene {
       hudText(this.state, {
         mode: modeLabel,
         brush: ZONES[this.zoneIndex],
-        rot: Math.round((this.mapRot * 180) / Math.PI),
+        rotDeg: ((getRotSteps() * 15) % 360 + 360) % 360,
         hoverText: this.hoverDescription(),
       })
     );
   }
 
-  // ----- saving -----
   private persist(): void {
-    saveGame(this.state, this.cameras.main, this.mapRot);
+    saveGame(this.state, this.cameras.main);
   }
 }
-
