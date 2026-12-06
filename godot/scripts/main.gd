@@ -286,7 +286,8 @@ func save_game() -> void:
 		f.store_string(JSON.stringify(town.to_dict()))
 
 func refresh_hud() -> void:
-	var mode_label := "Zoning" if mode == "zone" else ("Road" if mode == "road" else "Build " + Town.KINDS[kind].label)
+	var kind_label: String = Town.KINDS[kind].label
+	var mode_label: String = "Zoning" if mode == "zone" else ("Road" if mode == "road" else "Build " + kind_label)
 	var keys := []
 	for i in range(Town.KIND_ORDER.size()):
 		keys.append("%d %s" % [i + 1, Town.KINDS[Town.KIND_ORDER[i]].label])
