@@ -1,7 +1,7 @@
 import Phaser from "phaser";
 
 // Isometric grid math. Tiles are diamonds TILE_W wide and TILE_H tall.
-export const GRID_SIZE = 20;
+export const GRID_SIZE = 40;
 export const TILE_W = 64;
 export const TILE_H = 32;
 

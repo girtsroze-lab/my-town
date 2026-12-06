@@ -1,36 +1,55 @@
-// Saves the town to browser storage and loads it back exactly.
-export interface SavedBuilding {
-  c: number;
-  r: number;
-  kind: string;
-  rot: number;
-}
+import { Building, GameState, Person, Cell } from "../world/state";
 
 export interface SaveData {
-  v: 1;
-  tiles: string[];
-  buildings: SavedBuilding[];
+  v: 2;
+  seed: number;
+  cells: [string, Cell][];
+  buildings: Building[];
+  people: Person[];
+  nextId: number;
+  log: string[];
   zoom: number;
   scrollX: number;
   scrollY: number;
+  mapRot: number;
 }
 
-const KEY = "my-town-save-v1";
+const KEY = "my-town-save-v2";
 
-export function saveGame(data: SaveData): void {
+export function saveGame(g: GameState, cam: { zoom: number; scrollX: number; scrollY: number }, mapRot: number): void {
+  const data: SaveData = {
+    v: 2,
+    seed: g.seed,
+    cells: [...g.cells.entries()],
+    buildings: [...g.buildings.values()],
+    people: g.people,
+    nextId: g.nextId,
+    log: g.log,
+    zoom: cam.zoom,
+    scrollX: cam.scrollX,
+    scrollY: cam.scrollY,
+    mapRot,
+  };
   try {
     localStorage.setItem(KEY, JSON.stringify(data));
   } catch {
-    // Storage full or blocked: keep playing, nothing else to do.
+    // Storage full or blocked. The game keeps running.
   }
 }
 
-export function loadGame(): SaveData | null {
+export function loadGame(): { state: GameState; cam: SaveData } | null {
   try {
     const raw = localStorage.getItem(KEY);
     if (!raw) return null;
-    const data = JSON.parse(raw) as SaveData;
-    return data.v === 1 ? data : null;
+    const d = JSON.parse(raw) as SaveData;
+    if (d.v !== 2) return null;
+    const state = new GameState(d.seed);
+    state.cells = new Map(d.cells);
+    state.buildings = new Map(d.buildings.map((b) => [b.key, b]));
+    state.people = d.people;
+    state.nextId = d.nextId;
+    state.log = d.log;
+    return { state, cam: d };
   } catch {
     return null;
   }
